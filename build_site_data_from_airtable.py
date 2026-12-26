@@ -5,10 +5,18 @@ generated data/searchable_dataset.json.
 
 Applies the same hygiene rules as final_cleanup.py's Airtable-import pass
 (bare-URL-title companion-link merge, commentary/event junk exclusion,
-zero-tag drop), adapted to the Airtable pull: within-season record order
-is used as the "preceding row" adjacency proxy (Airtable's list order for
-CSV-imported data tracks the original spreadsheet row order), since the
-Airtable schema doesn't carry the original tab/row_index columns.
+zero-tag drop), adapted to the Airtable pull.
+
+Companion-link order (fixed 2026-12-25): a bare-URL row belongs to the
+item listed just above it in the original show sheet. Airtable returns
+records in record-ID order, NOT sheet order, so "the row above" has to be
+looked up in data/to_tag.csv (tab + row_index). Using Airtable's own order
+attached 96 of 98 companion links to a project from the wrong episode.
+
+Chapter timestamps (fixed 2026-12-25): the show sheets store "m:ss" in
+cells Excel reads as "h:mm", so every &t= value in Airtable is 60x too
+large (3:07 -> 11220s). fix_timestamp() corrects this at build time. If
+the values are ever corrected in Airtable itself, remove that call.
 
 Shorts exclusion: the Airtable schema has no `section` field, so Shorts
 rows can't be identified the way final_cleanup.py did it (section=="short").
@@ -66,6 +74,45 @@ def load_shorts_titles():
     with open(DATA / "to_tag.csv", newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     return {r["title_guess"].strip() for r in rows if r["section"] == "short" and r["title_guess"].strip()}
+
+
+TIMESTAMP_RE = re.compile(r"([?&]t=)(\d+)s?")
+
+
+def fix_timestamp(url):
+    """Undo the h:mm / m:ss mix-up in an episode deep link."""
+    def repl(m):
+        seconds = int(m.group(2))
+        if seconds % 60:
+            raise ValueError(f"timestamp is not a multiple of 60, already corrected? {url}")
+        return f"{m.group(1)}{seconds // 60}s"
+
+    return TIMESTAMP_RE.sub(repl, url) if url else url
+
+
+def load_companion_parent_titles():
+    """Map (episode_number, bare URL title) -> titles listed above it, nearest first."""
+    by_tab = defaultdict(list)
+    with open(DATA / "to_tag.csv", newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            by_tab[(r["source_file"], r["tab"])].append(r)
+    parents = {}
+    for rows in by_tab.values():
+        rows.sort(key=lambda r: int(r["row_index"]))
+        for i, r in enumerate(rows):
+            title = r["title_guess"].strip()
+            if not URL_RE.match(title) or not r["episode_number"].strip():
+                continue
+            above = []
+            for cand in reversed(rows[:i]):
+                # A link never belongs to an item in a different show section.
+                if cand["section"] != r["section"]:
+                    break
+                cand_title = cand["title_guess"].strip()
+                if cand_title and not URL_RE.match(cand_title):
+                    above.append((cand_title, cand["primary_url"].strip()))
+            parents[(int(r["episode_number"]), title)] = above
+    return parents
 
 
 RECAP_SPECIAL_TYPES = {"best_of", "year_end", "favorites_roundup"}
@@ -139,9 +186,11 @@ def main():
         if r["episode_number"] not in recap_episode_numbers and (r["title"] or "").strip()
     }
 
-    by_season = defaultdict(list)
+    # Titles can be edited in Airtable, so parents are found by title or URL.
+    by_episode = defaultdict(list)
     for r in records:
-        by_season[r["season"]].append(r)
+        by_episode[r["episode_number"]].append(r)
+    parent_titles = load_companion_parent_titles()
 
     drop_reasons = Counter()
     pre_drop = set()
@@ -163,34 +212,34 @@ def main():
     consumed = set()
     merged_count = 0
     orphaned_count = 0
-    by_id = {r["airtable_record_id"]: r for r in records}
 
-    for season, season_rows in by_season.items():
-        for idx, r in enumerate(season_rows):
-            rid = r["airtable_record_id"]
-            title = (r["title"] or "").strip()
-            if rid in pre_drop or not URL_RE.match(title):
-                continue
-            parent = None
-            for cand in reversed(season_rows[:idx]):
-                cand_title = (cand["title"] or "").strip()
-                if not cand_title or URL_RE.match(cand_title):
+    for r in records:
+        rid = r["airtable_record_id"]
+        title = (r["title"] or "").strip()
+        if rid in pre_drop or not URL_RE.match(title):
+            continue
+        # Only the item directly above counts. If it has since been pruned from
+        # Airtable, its companion link goes too rather than sliding onto an
+        # unrelated project.
+        parent = None
+        for cand_title, cand_url in parent_titles.get((r["episode_number"], title), [])[:1]:
+            for cand in by_episode[r["episode_number"]]:
+                if cand["airtable_record_id"] in pre_drop or cand is r:
                     continue
-                cid = cand["airtable_record_id"]
-                if cid in pre_drop or cid in consumed:
-                    continue
-                parent = cand
-                break
-            if parent is None:
-                consumed.add(rid)
-                drop_reasons["orphaned_url_row"] += 1
-                orphaned_count += 1
-                continue
-            extra_url = (r["source_url"] or title).strip()
-            if extra_url and extra_url not in parent["secondary_urls"]:
-                parent["secondary_urls"].append(extra_url)
-            consumed.add(rid)
-            merged_count += 1
+                same_title = (cand["title"] or "").strip() == cand_title
+                same_url = cand_url and (cand["source_url"] or "").strip() == cand_url
+                if same_title or same_url:
+                    parent = cand
+                    break
+        consumed.add(rid)
+        if parent is None:
+            drop_reasons["orphaned_url_row"] += 1
+            orphaned_count += 1
+            continue
+        extra_url = (r["source_url"] or title).strip()
+        if extra_url and extra_url not in parent["secondary_urls"]:
+            parent["secondary_urls"].append(extra_url)
+        merged_count += 1
 
     # Both checked post-merge (not pre_drop) so a companion row whose own
     # source_url/tags happen to be blank still gets a chance to be merged
@@ -275,7 +324,7 @@ def main():
             "edition": r["edition"],
             "source_url": r["source_url"],
             "secondary_urls": r["secondary_urls"],
-            "episode_video_url": r["episode_video_url"],
+            "episode_video_url": fix_timestamp(r["episode_video_url"]),
             "episode_blog_url": r["episode_blog_url"],
         })
 
