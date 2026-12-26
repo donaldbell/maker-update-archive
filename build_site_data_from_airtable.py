@@ -56,6 +56,15 @@ episode row is already gone (dropped in some earlier cleanup pass before
 this snapshot), so the recap mention is now the ONLY surviving record of
 that project (e.g. "Introducing the Raspberry Pi Pico", ep263). Blanket-
 excluding those would delete real content, not dedupe it, so they're kept.
+
+Approved desk rows (added 2026-12-25): rows marked Approved in the "Maker
+Update Archive Desk" base are saved to data/desk_approved.json by
+import_approved_rows.py and added here. A row that started in a season base
+replaces its original. Approved rows skip the title-based exclusions
+(commentary, events, Shorts), since a person has already decided on them, and
+skip fix_timestamp(), since their chapter times are already correct. The
+duplicate, no-tags and no-source rules still apply, and every approved row
+left off the site is listed with the reason when the build runs.
 """
 import csv
 import json
@@ -88,6 +97,15 @@ def fix_timestamp(url):
         return f"{m.group(1)}{seconds // 60}s"
 
     return TIMESTAMP_RE.sub(repl, url) if url else url
+
+
+def add_approved_rows(records):
+    """Add approved desk rows, replacing the season-base row each came from."""
+    path = DATA / "desk_approved.json"
+    approved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    by_id = {r["airtable_record_id"]: r for r in approved}
+    combined = [by_id.pop(r["airtable_record_id"], r) for r in records]
+    return combined + list(by_id.values()), approved
 
 
 def load_companion_parent_titles():
@@ -167,7 +185,9 @@ EXCLUDE_TITLES = COMMENTARY_EXCLUDE_TITLES | EVENT_EXCLUDE_TITLES
 
 def main():
     with open(DATA / "airtable_live_snapshot.json", encoding="utf-8") as f:
-        records = json.load(f)
+        season_records = json.load(f)
+    records, approved = add_approved_rows(season_records)
+    approved_ids = {r["airtable_record_id"] for r in approved}
 
     shorts_titles = load_shorts_titles()
     recap_episode_numbers = load_recap_episode_numbers()
@@ -193,14 +213,16 @@ def main():
     parent_titles = load_companion_parent_titles()
 
     drop_reasons = Counter()
+    drop_reason_by_id = {}
     pre_drop = set()
     for r in records:
         title = (r["title"] or "").strip()
         url = (r["source_url"] or "").strip()
-        if title in EXCLUDE_TITLES:
+        is_approved = r["airtable_record_id"] in approved_ids
+        if title in EXCLUDE_TITLES and not is_approved:
             pre_drop.add(r["airtable_record_id"])
             drop_reasons["commentary_or_event"] += 1
-        elif title in shorts_titles:
+        elif title in shorts_titles and not is_approved:
             pre_drop.add(r["airtable_record_id"])
             drop_reasons["shorts_segment"] += 1
         elif r["episode_number"] in recap_episode_numbers and (
@@ -208,6 +230,7 @@ def main():
         ):
             pre_drop.add(r["airtable_record_id"])
             drop_reasons["year_review_recap_duplicate"] += 1
+            drop_reason_by_id[r["airtable_record_id"]] = "repeats an item from an earlier episode"
 
     consumed = set()
     merged_count = 0
@@ -232,6 +255,7 @@ def main():
                     parent = cand
                     break
         consumed.add(rid)
+        drop_reason_by_id[rid] = "its title is only a link"
         if parent is None:
             drop_reasons["orphaned_url_row"] += 1
             orphaned_count += 1
@@ -255,9 +279,11 @@ def main():
         if not r["tags"]:
             zero_tag_drop.add(rid)
             drop_reasons["zero_tag"] += 1
+            drop_reason_by_id[rid] = "it has no tags"
         elif not (r["source_url"] or "").strip():
             no_source_drop.add(rid)
             drop_reasons["no_source_url"] += 1
+            drop_reason_by_id[rid] = "it has no Source URL"
 
     drop_set = pre_drop | consumed | zero_tag_drop | no_source_drop
     kept = [r for r in records if r["airtable_record_id"] not in drop_set]
@@ -305,6 +331,8 @@ def main():
             if (r["episode_number"], r["episode_date"]) != earliest_key:
                 global_dup_drop.add(r["airtable_record_id"])
                 drop_reasons["global_duplicate_source"] += 1
+                drop_reason_by_id[r["airtable_record_id"]] = (
+                    f"same Source URL as an item from episode {earliest_key[0]}")
 
     kept = [r for r in kept if r["airtable_record_id"] not in global_dup_drop]
     drop_set = drop_set | global_dup_drop
@@ -324,7 +352,9 @@ def main():
             "edition": r["edition"],
             "source_url": r["source_url"],
             "secondary_urls": r["secondary_urls"],
-            "episode_video_url": fix_timestamp(r["episode_video_url"]),
+            "episode_video_url": (
+                r["episode_video_url"] if r["airtable_record_id"] in approved_ids
+                else fix_timestamp(r["episode_video_url"])),
             "episode_blog_url": r["episode_blog_url"],
         })
 
@@ -339,12 +369,18 @@ def main():
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
 
     size_kb = out_path.stat().st_size / 1024
-    print(f"starting records: {len(records)}")
+    print(f"starting records: {len(season_records)} from season bases, "
+          f"{len(approved)} approved desk rows")
     print(f"URL-companion rows merged into parent: {merged_count}")
     print(f"URL-companion rows orphaned (dropped): {orphaned_count}")
     print(f"drop reasons: {dict(drop_reasons)}")
     print(f"total dropped: {len(drop_set)}")
     print(f"wrote {out_path}: {len(items)} items, {size_kb:.0f} KB")
+    left_out = [r for r in approved if r["airtable_record_id"] in drop_set]
+    print(f"approved rows on the site: {len(approved) - len(left_out)} of {len(approved)}")
+    for r in left_out:
+        print(f"  NOT on the site: ep {r['episode_number']} {r['title']!r}: "
+              f"{drop_reason_by_id[r['airtable_record_id']]}")
 
 
 if __name__ == "__main__":
